@@ -371,6 +371,8 @@ impl Session {
                         audio,
                         width,
                         height,
+                        bitrate_kbps,
+                        threads,
                     } => {
                         if recorder.is_some() {
                             tell(
@@ -388,14 +390,18 @@ impl Session {
                                     audio,
                                     audio_fd,
                                     target_size,
+                                    bitrate_kbps,
+                                    threads,
                                 ) {
                                     Ok(rec) => {
                                         eprintln!(
-                                            "braun: {}: recording started ({}, audio={}, target={:?})",
+                                            "braun: {}: recording started ({}, audio={}, target={:?}, bitrate={}k, threads={})",
                                             camera.id,
                                             rec.encoder().name(),
                                             rec.has_audio(),
                                             target_size,
+                                            if bitrate_kbps == 0 { 4000 } else { bitrate_kbps },
+                                            if threads == 0 { 4 } else { threads },
                                         );
                                         recorder = Some(rec);
                                         tell(&self.socket, &Reply::RecordingStarted);

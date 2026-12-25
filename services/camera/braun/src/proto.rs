@@ -31,11 +31,15 @@ pub enum Request {
     /// for microphone audio capture across user/system session boundaries.
     /// `encoder` is a GStreamer element name or empty/`"auto"` for default.
     /// `width`/`height` of `0` records at the native preview size.
+    /// `bitrate_kbps` of `0` uses the default (4000 kbps CBR); `threads` of
+    /// `0` uses the default (4 threads for `videoconvert`/`videoscale`).
     StartRecording {
         encoder: String,
         audio: bool,
         width: u32,
         height: u32,
+        bitrate_kbps: u32,
+        threads: u8,
     },
     /// Stop the active video recording and flush the container.
     StopRecording,
@@ -146,11 +150,15 @@ impl Request {
                 audio,
                 width,
                 height,
+                bitrate_kbps,
+                threads,
             } => {
                 out.push(7);
                 out.push(*audio as u8);
                 out.extend_from_slice(&width.to_le_bytes());
                 out.extend_from_slice(&height.to_le_bytes());
+                out.extend_from_slice(&bitrate_kbps.to_le_bytes());
+                out.push(*threads);
                 out.extend_from_slice(encoder.as_bytes());
             }
             Request::StopRecording => out.push(8),
@@ -182,18 +190,26 @@ impl Request {
             6 => Request::Release(reader.u32()?),
             7 => {
                 if let Some([audio]) = reader.take::<1>() {
-                    let (width, height) = if reader.0.len() >= 8 {
+                    let (width, height, bitrate_kbps, threads) = if reader.0.len() >= 13 {
                         let w = reader.u32().unwrap_or(0);
                         let h = reader.u32().unwrap_or(0);
-                        (w, h)
+                        let br = reader.u32().unwrap_or(0);
+                        let th = reader.take::<1>().map_or(0, |[t]| t);
+                        (w, h, br, th)
+                    } else if reader.0.len() >= 8 {
+                        let w = reader.u32().unwrap_or(0);
+                        let h = reader.u32().unwrap_or(0);
+                        (w, h, 0, 0)
                     } else {
-                        (0, 0)
+                        (0, 0, 0, 0)
                     };
                     Request::StartRecording {
                         encoder: reader.rest(),
                         audio: audio != 0,
                         width,
                         height,
+                        bitrate_kbps,
+                        threads,
                     }
                 } else {
                     Request::StartRecording {
@@ -201,6 +217,8 @@ impl Request {
                         audio: false,
                         width: 0,
                         height: 0,
+                        bitrate_kbps: 0,
+                        threads: 0,
                     }
                 }
             }
@@ -566,12 +584,16 @@ mod tests {
                 audio: false,
                 width: 0,
                 height: 0,
+                bitrate_kbps: 0,
+                threads: 0,
             },
             Request::StartRecording {
                 encoder: "v4l2h264enc".into(),
                 audio: true,
                 width: 720,
                 height: 960,
+                bitrate_kbps: 8000,
+                threads: 4,
             },
             Request::StopRecording,
             Request::RecordingCapabilities,
@@ -587,6 +609,8 @@ mod tests {
                 audio: false,
                 width: 0,
                 height: 0,
+                bitrate_kbps: 0,
+                threads: 0,
             })
         );
         for reply in [

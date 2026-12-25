@@ -95,40 +95,28 @@ impl Encoder {
     }
 
     /// GStreamer pipeline fragment from `videoconvert` output to the parser/muxer.
-    fn pipeline_args(self) -> &'static [&'static str] {
+    fn pipeline_args(self, bitrate_kbps: u32) -> Vec<String> {
+        let bps = (if bitrate_kbps == 0 { 4000 } else { bitrate_kbps }) as u64 * 1000;
+        let v4l2_ctrl = format!("extra-controls=c,video_bitrate_mode=1,video_bitrate={bps}");
         match self {
-            Encoder::V4l2H264 => &[
-                "video/x-raw,format=NV12",
-                "!",
-                "v4l2h264enc",
-                "extra-controls=c,video_bitrate=4000000",
+            Encoder::V4l2H264 => vec!["video/x-raw,format=NV12".into(), "!".into(), "v4l2h264enc".into(), v4l2_ctrl],
+            Encoder::V4l2H265 => vec!["video/x-raw,format=NV12".into(), "!".into(), "v4l2h265enc".into(), v4l2_ctrl],
+            Encoder::V4l2Vp8 => vec!["video/x-raw,format=NV12".into(), "!".into(), "v4l2vp8enc".into(), v4l2_ctrl],
+            Encoder::V4l2Mpeg4 => vec!["video/x-raw,format=NV12".into(), "!".into(), "v4l2mpeg4enc".into(), v4l2_ctrl],
+            Encoder::X264 => vec![
+                "video/x-raw,format=I420".into(),
+                "!".into(),
+                "x264enc".into(),
+                "tune=zerolatency".into(),
+                "speed-preset=ultrafast".into(),
+                format!("bitrate={}", if bitrate_kbps == 0 { 4000 } else { bitrate_kbps }),
             ],
-            Encoder::V4l2H265 => &[
-                "video/x-raw,format=NV12",
-                "!",
-                "v4l2h265enc",
-                "extra-controls=c,video_bitrate=4000000",
+            Encoder::OpenH264 => vec![
+                "video/x-raw,format=I420".into(),
+                "!".into(),
+                "openh264enc".into(),
+                format!("bitrate={bps}"),
             ],
-            Encoder::V4l2Vp8 => &[
-                "video/x-raw,format=NV12",
-                "!",
-                "v4l2vp8enc",
-                "extra-controls=c,video_bitrate=4000000",
-            ],
-            Encoder::V4l2Mpeg4 => &[
-                "video/x-raw,format=NV12",
-                "!",
-                "v4l2mpeg4enc",
-                "extra-controls=c,video_bitrate=4000000",
-            ],
-            Encoder::X264 => &[
-                "video/x-raw,format=I420",
-                "!",
-                "x264enc",
-                "tune=zerolatency",
-                "speed-preset=ultrafast",
-            ],
-            Encoder::OpenH264 => &["video/x-raw,format=I420", "!", "openh264enc"],
         }
     }
 
@@ -224,7 +212,6 @@ fn has_gst_element(element: &str) -> bool {
 struct ActivePipeline {
     width: usize,
     height: usize,
-    has_audio: bool,
     tx: SyncSender<Vec<u8>>,
     writer: JoinHandle<()>,
     child: Child,
@@ -237,6 +224,8 @@ pub struct Recorder {
     audio: Option<AudioPipeline>,
     audio_fd: Option<OwnedFd>,
     target_size: Option<(u32, u32)>,
+    bitrate_kbps: u32,
+    threads: u8,
     output: Option<File>,
     pipeline: Option<ActivePipeline>,
     dropped: u64,
@@ -245,14 +234,17 @@ pub struct Recorder {
 impl Recorder {
     /// Prepares a new recording to `output`, selecting `preferred_encoder`
     /// (empty or `"auto"` for automatic selection), optional microphone audio
-    /// (with an optional pre-connected PipeWire socket FD), and optional target
-    /// output dimensions `(width, height)`.
+    /// (with an optional pre-connected PipeWire socket FD), optional target
+    /// output dimensions `(width, height)`, target bitrate in kbps (`0` = 4000),
+    /// and worker thread count for `videoconvert`/`videoscale` (`0` = 4).
     pub fn start(
         output: File,
         preferred_encoder: &str,
         audio: bool,
         audio_fd: Option<OwnedFd>,
         target_size: Option<(u32, u32)>,
+        bitrate_kbps: u32,
+        threads: u8,
     ) -> Result<Self, String> {
         let encoder = Encoder::select(preferred_encoder)?;
         let audio_pipeline = if audio {
@@ -269,6 +261,8 @@ impl Recorder {
             audio: audio_pipeline,
             audio_fd,
             target_size,
+            bitrate_kbps: if bitrate_kbps == 0 { 4000 } else { bitrate_kbps },
+            threads: if threads == 0 { 4 } else { threads },
             output: Some(output),
             pipeline: None,
             dropped: 0,
@@ -296,6 +290,8 @@ impl Recorder {
                 self.audio,
                 self.audio_fd.take(),
                 self.target_size,
+                self.bitrate_kbps,
+                self.threads,
                 output,
                 width,
                 height,
@@ -326,18 +322,16 @@ impl Recorder {
         if self.dropped > 0 {
             eprintln!("braun: video recording dropped {} frame(s)", self.dropped);
         }
-        // Closing the channel lets the writer thread close gst-launch's stdin,
-        // which sends EOS through fdsrc.
+        // Disconnect the frame channel so the writer stops queuing new frames.
+        // Signal gst-launch-1.0 -e BEFORE joining the writer thread: if the
+        // encoder stalled on a full pipe buffer, writer.join() would otherwise
+        // deadlock waiting for stdin.write_all() to unblock.
         drop(pipeline.tx);
-        let _ = pipeline.writer.join();
-        // When a live audio source is attached, closing fdsrc alone does not
-        // send EOS to the audio branch; SIGINT triggers gst-launch-1.0 -e to
-        // send EOS to every source and flush the muxer cleanly.
-        if pipeline.has_audio {
-            // SAFETY: sends SIGINT to the child gst-launch-1.0 process we spawned.
-            unsafe {
-                libc::kill(pipeline.child.id() as libc::pid_t, libc::SIGINT);
-            }
+        // Always signal gst-launch-1.0 -e so it initiates EOS cleanly even if
+        // the video pipe buffer is full or a live audio source is attached.
+        // SAFETY: sends SIGINT to the child gst-launch-1.0 process we spawned.
+        unsafe {
+            libc::kill(pipeline.child.id() as libc::pid_t, libc::SIGINT);
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
@@ -357,6 +351,7 @@ impl Recorder {
                 Err(error) => return Err(format!("waiting for video encoder: {error}")),
             }
         };
+        let _ = pipeline.writer.join();
         if status.success() {
             Ok(())
         } else {
@@ -400,12 +395,15 @@ fn spawn_pipeline(
     audio: Option<AudioPipeline>,
     audio_fd: Option<OwnedFd>,
     target_size: Option<(u32, u32)>,
+    bitrate_kbps: u32,
+    threads: u8,
     output: File,
     width: usize,
     height: usize,
 ) -> Result<ActivePipeline, String> {
     let mut args: Vec<String> = vec!["-q".into(), "-e".into()];
     let scaled = resolved_target_size(width, height, target_size);
+    let n_threads = format!("n-threads={}", threads.max(1));
     let pw_fd = if audio.is_some_and(|a| a.source == "pipewiresrc") {
         audio_fd.as_ref().map(|fd| fd.as_raw_fd())
     } else {
@@ -435,13 +433,14 @@ fn spawn_pipeline(
         if let Some((tw, th)) = scaled {
             args.extend([
                 "videoscale".into(),
+                n_threads.clone(),
                 "!".into(),
                 format!("video/x-raw,width={tw},height={th}"),
                 "!".into(),
             ]);
         }
-        args.extend(["videoconvert".into(), "!".into()]);
-        args.extend(encoder.pipeline_args().iter().map(|s| (*s).to_string()));
+        args.extend(["videoconvert".into(), n_threads.clone(), "!".into()]);
+        args.extend(encoder.pipeline_args(bitrate_kbps));
         if let Some(parser) = encoder.parser() {
             args.push("!".into());
             args.push(parser.to_string());
@@ -488,13 +487,14 @@ fn spawn_pipeline(
         if let Some((tw, th)) = scaled {
             args.extend([
                 "videoscale".into(),
+                n_threads.clone(),
                 "!".into(),
                 format!("video/x-raw,width={tw},height={th}"),
                 "!".into(),
             ]);
         }
-        args.extend(["videoconvert".into(), "!".into()]);
-        args.extend(encoder.pipeline_args().iter().map(|s| (*s).to_string()));
+        args.extend(["videoconvert".into(), n_threads, "!".into()]);
+        args.extend(encoder.pipeline_args(bitrate_kbps));
         if let Some(parser) = encoder.parser() {
             args.push("!".into());
             args.push(parser.to_string());
@@ -589,7 +589,6 @@ fn spawn_pipeline(
     Ok(ActivePipeline {
         width,
         height,
-        has_audio: audio.is_some(),
         tx,
         writer,
         child,
