@@ -18,6 +18,7 @@ use crate::gpu::Gpu;
 use crate::isp::{self, Exposure, Rendering, Tone};
 use crate::photo::{self, Group};
 use crate::proto::{self, Reply, Request, Shared};
+use crate::video::Recorder;
 
 /// Frames the sensor takes to apply new exposure controls, plus one.
 const SETTLE: usize = 3;
@@ -228,7 +229,14 @@ impl Session {
                     &self.socket,
                     &Reply::Failed(shot, "no camera is open".into()),
                 ),
-                Request::Close | Request::Focus(..) | Request::Release(_) => {}
+                Request::StartRecording => tell(
+                    &self.socket,
+                    &Reply::RecordingFailed("no camera is open".into()),
+                ),
+                Request::Close
+                | Request::Focus(..)
+                | Request::Release(_)
+                | Request::StopRecording => {}
             }
         }
     }
@@ -291,8 +299,12 @@ impl Session {
         let tone = Tone::new();
         let mut since_exposure = 0;
         let mut sequence = 0u64;
+        let mut recorder: Option<Recorder> = None;
         loop {
             if WANTED.load(Ordering::SeqCst) != self.id {
+                if let Some(active) = recorder.take() {
+                    finish_recording(active, self.socket.clone());
+                }
                 tell(
                     &self.socket,
                     &Reply::Failed(0, "another app took the camera".into()),
@@ -303,12 +315,27 @@ impl Session {
                 let (request, fds) = match self.next(false) {
                     Ok(Some(next)) => next,
                     Ok(None) => break,
-                    Err(()) => return Ok(Stop::Gone),
+                    Err(()) => {
+                        if let Some(active) = recorder.take() {
+                            let _ = active.finish();
+                        }
+                        return Ok(Stop::Gone);
+                    }
                 };
                 match request {
-                    Request::Open(next) if next != id => return Ok(Stop::Open(next)),
+                    Request::Open(next) if next != id => {
+                        if let Some(active) = recorder.take() {
+                            finish_recording(active, self.socket.clone());
+                        }
+                        return Ok(Stop::Open(next));
+                    }
                     Request::Open(_) => {}
-                    Request::Close => return Ok(Stop::Close),
+                    Request::Close => {
+                        if let Some(active) = recorder.take() {
+                            finish_recording(active, self.socket.clone());
+                        }
+                        return Ok(Stop::Close);
+                    }
                     Request::Zoom(zoom) => self.zoom = zoom,
                     Request::Focus(x, y) => {
                         if let Some(lens) = &camera.lens {
@@ -328,6 +355,39 @@ impl Session {
                             .expose(exposure.lines, exposure.gain)
                             .map_err(failed)?;
                         since_exposure = 0;
+                    }
+                    Request::StartRecording => {
+                        if recorder.is_some() {
+                            tell(
+                                &self.socket,
+                                &Reply::RecordingFailed("already recording".into()),
+                            );
+                        } else if let Some(fd) = fds.into_iter().next() {
+                            match Recorder::start(File::from(fd)) {
+                                Ok(rec) => {
+                                    eprintln!(
+                                        "braun: {}: recording started ({})",
+                                        camera.id,
+                                        rec.encoder().name()
+                                    );
+                                    recorder = Some(rec);
+                                    tell(&self.socket, &Reply::RecordingStarted);
+                                }
+                                Err(error) => {
+                                    tell(&self.socket, &Reply::RecordingFailed(error));
+                                }
+                            }
+                        } else {
+                            tell(
+                                &self.socket,
+                                &Reply::RecordingFailed("no file for the video".into()),
+                            );
+                        }
+                    }
+                    Request::StopRecording => {
+                        if let Some(active) = recorder.take() {
+                            finish_recording(active, self.socket.clone());
+                        }
                     }
                 }
             }
@@ -393,6 +453,15 @@ impl Session {
                 && step_sweep(active, bgra, pw, ph, &device, &mut focus).map_err(failed)?
             {
                 sweep = None;
+            }
+            if let Some(active) = &mut recorder
+                && let Err(error) = active.push(bgra, pw, ph)
+            {
+                let finished = recorder.take();
+                if let Some(rec) = finished {
+                    let _ = rec.finish();
+                }
+                tell(&self.socket, &Reply::RecordingFailed(error));
             }
             // A client still reading every slot misses this frame.
             if let Some(slot) = held.iter().position(|held| !held)
@@ -462,6 +531,18 @@ impl Session {
         });
         Ok(())
     }
+}
+
+/// Finishes an active recording on a background thread so the preview keeps
+/// streaming while the encoder flushes.
+fn finish_recording(recorder: Recorder, socket: Arc<OwnedFd>) {
+    std::thread::spawn(move || {
+        let reply = match recorder.finish() {
+            Ok(()) => Reply::RecordingStopped,
+            Err(error) => Reply::RecordingFailed(error),
+        };
+        tell(&socket, &reply);
+    });
 }
 
 /// Measures the frame for the sweep and moves the lens on; true once the

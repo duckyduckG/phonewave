@@ -26,6 +26,10 @@ pub enum Request {
     Shoot(u32, Option<(u32, u32)>),
     /// The client has read the frame in this slot.
     Release(u32),
+    /// Start recording video into the attached file descriptor (MP4).
+    StartRecording,
+    /// Stop the active video recording and flush the container.
+    StopRecording,
 }
 
 /// What braun says.
@@ -54,6 +58,12 @@ pub enum Reply {
     Saved(u32),
     /// Photo `shot` failed, or, for 0, the camera did: it is closed.
     Failed(u32, String),
+    /// Video recording has started.
+    RecordingStarted,
+    /// Video recording has stopped and the output file is flushed.
+    RecordingStopped,
+    /// Video recording failed to start or finish.
+    RecordingFailed(String),
 }
 
 /// The most descriptors beside one message.
@@ -112,6 +122,8 @@ impl Request {
                 out.push(6);
                 out.extend_from_slice(&slot.to_le_bytes());
             }
+            Request::StartRecording => out.push(7),
+            Request::StopRecording => out.push(8),
         }
         out
     }
@@ -133,6 +145,8 @@ impl Request {
                 )
             }
             6 => Request::Release(reader.u32()?),
+            7 => Request::StartRecording,
+            8 => Request::StopRecording,
             _ => return None,
         })
     }
@@ -186,6 +200,16 @@ impl Reply {
                 }
                 out.extend_from_slice(&text.as_bytes()[..end]);
             }
+            Reply::RecordingStarted => out.push(6),
+            Reply::RecordingStopped => out.push(7),
+            Reply::RecordingFailed(text) => {
+                out.push(8);
+                let mut end = text.len().min(MAX_MESSAGE - 4);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.extend_from_slice(&text.as_bytes()[..end]);
+            }
         }
         out
     }
@@ -210,6 +234,9 @@ impl Reply {
             3 => Reply::Captured(reader.u32()?),
             4 => Reply::Saved(reader.u32()?),
             5 => Reply::Failed(reader.u32()?, reader.rest()),
+            6 => Reply::RecordingStarted,
+            7 => Reply::RecordingStopped,
+            8 => Reply::RecordingFailed(reader.rest()),
             _ => return None,
         })
     }
@@ -454,6 +481,8 @@ mod tests {
             Request::Shoot(7, None),
             Request::Shoot(8, Some((1440, 1080))),
             Request::Release(2),
+            Request::StartRecording,
+            Request::StopRecording,
         ] {
             assert_eq!(Request::decode(&request.encode()), Some(request));
         }
@@ -474,6 +503,9 @@ mod tests {
             Reply::Captured(3),
             Reply::Saved(3),
             Reply::Failed(0, "OV50E40: no frame from the sensor".into()),
+            Reply::RecordingStarted,
+            Reply::RecordingStopped,
+            Reply::RecordingFailed("no encoder".into()),
         ] {
             assert_eq!(Reply::decode(&reply.encode()), Some(reply));
         }

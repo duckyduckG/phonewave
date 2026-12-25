@@ -178,6 +178,8 @@ message. `braun::client` speaks it; `braun::proto` has the encoding.
 | `Shoot(shot)` with a file, or a file, a raw file and a notes file | Take photo `shot` into the file |
 | `Shoot(shot)` with `width` and `height` after the shot, and a file | Take photo `shot` into the file at that size: the middle of the frame at its aspect ratio, scaled |
 | `Release(slot)` | The preview in `slot` is read |
+| `StartRecording` with a file | Start recording H.264 MP4 video into the file (`v4l2h264enc`, falling back to `x264enc` or `openh264enc`) |
+| `StopRecording` | Stop recording and flush the MP4 container |
 
 | Reply | Meaning |
 |---|---|
@@ -186,6 +188,9 @@ message. `braun::client` speaks it; `braun::proto` has the encoding.
 | `Captured(shot)` | The burst is in; the photo is developing |
 | `Saved(shot)` | The photo is written |
 | `Failed(shot, text)` | Photo `shot` failed; for 0, the camera did and is closed |
+| `RecordingStarted` | Video recording has started |
+| `RecordingStopped` | Video recording has stopped and the output file is flushed |
+| `RecordingFailed(text)` | Video recording failed to start or finish |
 
 One camera streams at a time. The session that opens one last takes it,
 and the one streaming hears `Failed(0, "another app took the camera")`.
