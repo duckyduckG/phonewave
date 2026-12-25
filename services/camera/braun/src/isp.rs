@@ -116,6 +116,72 @@ pub struct Rendering {
     pub shading: [[f32; 3]; SHADING_NODES],
 }
 
+/// Selectable colour look applied after the sensor colour correction matrix.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorProfile {
+    #[default]
+    Natural,
+    Vivid,
+    Warm,
+    Cool,
+    Mono,
+}
+
+impl ColorProfile {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "vivid" => Self::Vivid,
+            "warm" => Self::Warm,
+            "cool" => Self::Cool,
+            "mono" => Self::Mono,
+            _ => Self::Natural,
+        }
+    }
+
+    /// Composes this colour profile with a row-major 3x3 CCM.
+    pub fn apply_to_ccm(self, ccm: [f32; 9]) -> [f32; 9] {
+        let p: [f32; 9] = match self {
+            Self::Natural => return ccm,
+            Self::Vivid => {
+                // 1.30x saturation around Rec.709 luminance.
+                let s = 1.30_f32;
+                let lr = 0.2126 * (1.0 - s);
+                let lg = 0.7152 * (1.0 - s);
+                let lb = 0.0722 * (1.0 - s);
+                [
+                    lr + s, lg, lb,
+                    lr, lg + s, lb,
+                    lr, lg, lb + s,
+                ]
+            }
+            Self::Warm => [
+                1.12, 0.0, 0.0,
+                0.0, 1.02, 0.0,
+                0.0, 0.0, 0.86,
+            ],
+            Self::Cool => [
+                0.88, 0.0, 0.0,
+                0.0, 1.00, 0.0,
+                0.0, 0.0, 1.14,
+            ],
+            Self::Mono => [
+                0.2126, 0.7152, 0.0722,
+                0.2126, 0.7152, 0.0722,
+                0.2126, 0.7152, 0.0722,
+            ],
+        };
+        let mut out = [0.0_f32; 9];
+        for row in 0..3 {
+            for col in 0..3 {
+                out[row * 3 + col] = p[row * 3] * ccm[col]
+                    + p[row * 3 + 1] * ccm[3 + col]
+                    + p[row * 3 + 2] * ccm[6 + col];
+            }
+        }
+        out
+    }
+}
+
 impl Rendering {
     pub fn neutral(colour: &Colour) -> Self {
         let ct = SHOWN_CT;
@@ -126,6 +192,11 @@ impl Rendering {
             ct,
             shading: shading_at(colour, ct, 1.0),
         }
+    }
+
+    pub fn with_profile(mut self, profile: ColorProfile) -> Self {
+        self.ccm = profile.apply_to_ccm(self.ccm);
+        self
     }
 }
 

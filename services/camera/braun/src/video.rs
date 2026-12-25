@@ -3,9 +3,12 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Bounded queue between the preview loop and the encoder writer thread.
 /// Frames are dropped if the encoder falls behind, so the preview never stalls.
@@ -212,6 +215,8 @@ struct ActivePipeline {
 pub struct Recorder {
     encoder: Encoder,
     audio: Option<AudioPipeline>,
+    audio_fd: Option<OwnedFd>,
+    target_size: Option<(u32, u32)>,
     output: Option<File>,
     pipeline: Option<ActivePipeline>,
     dropped: u64,
@@ -219,8 +224,16 @@ pub struct Recorder {
 
 impl Recorder {
     /// Prepares a new recording to `output`, selecting `preferred_encoder`
-    /// (empty or `"auto"` for automatic selection) and optional microphone audio.
-    pub fn start(output: File, preferred_encoder: &str, audio: bool) -> Result<Self, String> {
+    /// (empty or `"auto"` for automatic selection), optional microphone audio
+    /// (with an optional pre-connected PipeWire socket FD), and optional target
+    /// output dimensions `(width, height)`.
+    pub fn start(
+        output: File,
+        preferred_encoder: &str,
+        audio: bool,
+        audio_fd: Option<OwnedFd>,
+        target_size: Option<(u32, u32)>,
+    ) -> Result<Self, String> {
         let encoder = Encoder::select(preferred_encoder)?;
         let audio_pipeline = if audio {
             let detected = AudioPipeline::detect(encoder);
@@ -234,6 +247,8 @@ impl Recorder {
         Ok(Self {
             encoder,
             audio: audio_pipeline,
+            audio_fd,
+            target_size,
             output: Some(output),
             pipeline: None,
             dropped: 0,
@@ -259,6 +274,8 @@ impl Recorder {
             self.pipeline = Some(spawn_pipeline(
                 self.encoder,
                 self.audio,
+                self.audio_fd.take(),
+                self.target_size,
                 output,
                 width,
                 height,
@@ -302,10 +319,24 @@ impl Recorder {
                 libc::kill(pipeline.child.id() as libc::pid_t, libc::SIGINT);
             }
         }
-        let status = pipeline
-            .child
-            .wait()
-            .map_err(|error| format!("waiting for video encoder: {error}"))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match pipeline.child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(None) => {
+                    eprintln!("braun: video encoder timed out on EOS; terminating");
+                    let _ = pipeline.child.kill();
+                    break pipeline
+                        .child
+                        .wait()
+                        .map_err(|error| format!("waiting for video encoder: {error}"))?;
+                }
+                Err(error) => return Err(format!("waiting for video encoder: {error}")),
+            }
+        };
         if status.success() {
             Ok(())
         } else {
@@ -314,14 +345,52 @@ impl Recorder {
     }
 }
 
+/// Computes an orientation-matched, 16-aligned target size when the caller
+/// requests a specific recording resolution.
+fn resolved_target_size(
+    width: usize,
+    height: usize,
+    target_size: Option<(u32, u32)>,
+) -> Option<(usize, usize)> {
+    let (tw, th) = target_size?;
+    if tw == 0 || th == 0 {
+        return None;
+    }
+    let (short, long) = if tw <= th {
+        (tw as usize, th as usize)
+    } else {
+        (th as usize, tw as usize)
+    };
+    let (out_w, out_h) = if width >= height {
+        (long, short)
+    } else {
+        (short, long)
+    };
+    let out_w = (out_w & !15).max(16);
+    let out_h = (out_h & !15).max(16);
+    if out_w == width && out_h == height {
+        None
+    } else {
+        Some((out_w, out_h))
+    }
+}
+
 fn spawn_pipeline(
     encoder: Encoder,
     audio: Option<AudioPipeline>,
+    audio_fd: Option<OwnedFd>,
+    target_size: Option<(u32, u32)>,
     output: File,
     width: usize,
     height: usize,
 ) -> Result<ActivePipeline, String> {
     let mut args: Vec<String> = vec!["-q".into(), "-e".into()];
+    let scaled = resolved_target_size(width, height, target_size);
+    let pw_fd = if audio.is_some_and(|a| a.source == "pipewiresrc") {
+        audio_fd.as_ref().map(|fd| fd.as_raw_fd())
+    } else {
+        None
+    };
 
     if let Some(audio) = audio {
         // Muxer branch
@@ -342,9 +411,16 @@ fn spawn_pipeline(
             format!("height={height}"),
             "framerate=30/1".into(),
             "!".into(),
-            "videoconvert".into(),
-            "!".into(),
         ]);
+        if let Some((tw, th)) = scaled {
+            args.extend([
+                "videoscale".into(),
+                "!".into(),
+                format!("video/x-raw,width={tw},height={th}"),
+                "!".into(),
+            ]);
+        }
+        args.extend(["videoconvert".into(), "!".into()]);
         args.extend(encoder.pipeline_args().iter().map(|s| (*s).to_string()));
         if let Some(parser) = encoder.parser() {
             args.push("!".into());
@@ -353,9 +429,14 @@ fn spawn_pipeline(
         args.extend(["!", "queue", "!", "mux."].into_iter().map(String::from));
 
         // Audio branch
+        args.push(audio.source.to_string());
+        if let Some(fd) = pw_fd {
+            args.push(format!("fd={fd}"));
+        }
         args.extend(
             [
-                audio.source,
+                "!",
+                "audio/x-raw",
                 "!",
                 "audioconvert",
                 "!",
@@ -383,9 +464,16 @@ fn spawn_pipeline(
             format!("height={height}"),
             "framerate=30/1".into(),
             "!".into(),
-            "videoconvert".into(),
-            "!".into(),
         ]);
+        if let Some((tw, th)) = scaled {
+            args.extend([
+                "videoscale".into(),
+                "!".into(),
+                format!("video/x-raw,width={tw},height={th}"),
+                "!".into(),
+            ]);
+        }
+        args.extend(["videoconvert".into(), "!".into()]);
         args.extend(encoder.pipeline_args().iter().map(|s| (*s).to_string()));
         if let Some(parser) = encoder.parser() {
             args.push("!".into());
@@ -396,13 +484,28 @@ fn spawn_pipeline(
         args.extend(["!", "fdsink", "fd=1"].into_iter().map(String::from));
     }
 
-    let mut child = Command::new("gst-launch-1.0")
-        .args(&args)
+    let mut cmd = Command::new("gst-launch-1.0");
+    cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::from(output))
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if let Some(fd) = pw_fd {
+        // SAFETY: clears FD_CLOEXEC on the inherited PipeWire socket FD in the
+        // child process right before exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|error| format!("starting gst-launch-1.0: {error}"))?;
+    // The child now owns a copy of the PipeWire socket FD.
+    drop(audio_fd);
 
     let mut stdin = child
         .stdin

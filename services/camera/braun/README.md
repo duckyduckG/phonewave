@@ -178,9 +178,10 @@ message. `braun::client` speaks it; `braun::proto` has the encoding.
 | `Shoot(shot)` with a file, or a file, a raw file and a notes file | Take photo `shot` into the file |
 | `Shoot(shot)` with `width` and `height` after the shot, and a file | Take photo `shot` into the file at that size: the middle of the frame at its aspect ratio, scaled |
 | `Release(slot)` | The preview in `slot` is read |
-| `StartRecording { encoder, audio }` with a file | Start recording video into the file using the named GStreamer encoder (`v4l2h264enc`, `v4l2h265enc`, `v4l2vp8enc`, `v4l2mpeg4enc`, `x264enc`, `openh264enc`, or empty/`auto`), with optional microphone audio (`pipewiresrc`/`pulsesrc` + `voaacenc`/`avenc_aac`/`opusenc`) |
+| `StartRecording { encoder, audio, width, height }` with a file (and optional PipeWire socket fd) | Start recording video into the file using the named GStreamer encoder (`v4l2h264enc`, `v4l2h265enc`, `v4l2vp8enc`, `v4l2mpeg4enc`, `x264enc`, `openh264enc`, or empty/`auto`), optional target dimensions (`0` for native preview size, 16-aligned and orientation-matched), and optional microphone audio (`pipewiresrc fd=<N>`/`pulsesrc` + `voaacenc`/`avenc_aac`/`opusenc`) |
 | `StopRecording` | Stop recording and flush the container |
 | `RecordingCapabilities` | Query available video encoders and microphone audio support |
+| `ColorProfile(name)` | Select a colour look (`natural`, `vivid`, `warm`, `cool`, `mono`) applied to preview, video, and photos |
 
 | Reply | Meaning |
 |---|---|

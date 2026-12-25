@@ -129,6 +129,7 @@ pub fn start(socket: OwnedFd) -> std::io::Result<()> {
         id: SESSIONS.fetch_add(1, Ordering::Relaxed),
         socket: Arc::new(socket),
         zoom: 1.0,
+        color_profile: isp::ColorProfile::Natural,
     };
     std::thread::Builder::new()
         .name(format!("session {}", session.id))
@@ -180,6 +181,7 @@ struct Session {
     id: u64,
     socket: Arc<OwnedFd>,
     zoom: f32,
+    color_profile: isp::ColorProfile,
 }
 
 /// Sends `reply` on `socket`; a client that left hears nothing.
@@ -225,6 +227,9 @@ impl Session {
                     }
                 },
                 Request::Zoom(zoom) => self.zoom = zoom,
+                Request::ColorProfile(profile) => {
+                    self.color_profile = isp::ColorProfile::from_name(&profile);
+                }
                 Request::Shoot(shot, _) => tell(
                     &self.socket,
                     &Reply::Failed(shot, "no camera is open".into()),
@@ -338,6 +343,9 @@ impl Session {
                         return Ok(Stop::Close);
                     }
                     Request::Zoom(zoom) => self.zoom = zoom,
+                Request::ColorProfile(profile) => {
+                    self.color_profile = isp::ColorProfile::from_name(&profile);
+                }
                     Request::Focus(x, y) => {
                         if let Some(lens) = &camera.lens {
                             sweep = Some(Sweep::coarse(x, y, lens));
@@ -349,7 +357,8 @@ impl Session {
                         }
                     }
                     Request::Shoot(shot, size) => {
-                        self.shoot(shot, size, fds, &mut device, exposure, &rendering)
+                        let view_rendering = rendering.with_profile(self.color_profile);
+                        self.shoot(shot, size, fds, &mut device, exposure, &view_rendering)
                             .map_err(failed)?;
                         // Back to the preview's exposure.
                         device
@@ -357,33 +366,50 @@ impl Session {
                             .map_err(failed)?;
                         since_exposure = 0;
                     }
-                    Request::StartRecording { encoder, audio } => {
+                    Request::StartRecording {
+                        encoder,
+                        audio,
+                        width,
+                        height,
+                    } => {
                         if recorder.is_some() {
                             tell(
                                 &self.socket,
                                 &Reply::RecordingFailed("already recording".into()),
                             );
-                        } else if let Some(fd) = fds.into_iter().next() {
-                            match Recorder::start(File::from(fd), &encoder, audio) {
-                                Ok(rec) => {
-                                    eprintln!(
-                                        "braun: {}: recording started ({}, audio={})",
-                                        camera.id,
-                                        rec.encoder().name(),
-                                        rec.has_audio()
-                                    );
-                                    recorder = Some(rec);
-                                    tell(&self.socket, &Reply::RecordingStarted);
-                                }
-                                Err(error) => {
-                                    tell(&self.socket, &Reply::RecordingFailed(error));
-                                }
-                            }
                         } else {
-                            tell(
-                                &self.socket,
-                                &Reply::RecordingFailed("no file for the video".into()),
-                            );
+                            let mut fds_iter = fds.into_iter();
+                            if let Some(fd) = fds_iter.next() {
+                                let audio_fd = fds_iter.next();
+                                let target_size = (width > 0 && height > 0).then_some((width, height));
+                                match Recorder::start(
+                                    File::from(fd),
+                                    &encoder,
+                                    audio,
+                                    audio_fd,
+                                    target_size,
+                                ) {
+                                    Ok(rec) => {
+                                        eprintln!(
+                                            "braun: {}: recording started ({}, audio={}, target={:?})",
+                                            camera.id,
+                                            rec.encoder().name(),
+                                            rec.has_audio(),
+                                            target_size,
+                                        );
+                                        recorder = Some(rec);
+                                        tell(&self.socket, &Reply::RecordingStarted);
+                                    }
+                                    Err(error) => {
+                                        tell(&self.socket, &Reply::RecordingFailed(error));
+                                    }
+                                }
+                            } else {
+                                tell(
+                                    &self.socket,
+                                    &Reply::RecordingFailed("no file for the video".into()),
+                                );
+                            }
                         }
                     }
                     Request::StopRecording => {
@@ -398,13 +424,14 @@ impl Session {
             }
 
             let frame = device.latest_frame().map_err(failed)?;
+            let view_rendering = rendering.with_profile(self.color_profile);
             let mut cpu_preview = None;
             let (bgra, pw, ph, stats) = if let Some(gs) = &mut gpu_session {
                 match gs.preview(
                     frame.index,
                     frame.data,
                     &camera,
-                    &rendering,
+                    &view_rendering,
                     exposure.digital,
                     self.zoom,
                 ) {
@@ -419,7 +446,7 @@ impl Session {
                             frame.data,
                             frame.stride,
                             &camera,
-                            &rendering,
+                            &view_rendering,
                             exposure.digital,
                             self.zoom,
                             &tone,
@@ -434,7 +461,7 @@ impl Session {
                     frame.data,
                     frame.stride,
                     &camera,
-                    &rendering,
+                    &view_rendering,
                     exposure.digital,
                     self.zoom,
                     &tone,

@@ -132,37 +132,59 @@ fn main(
 
         let cell_x = first_x + x * step;
         let cell_y = first_y + y * step;
-        let left = cell_x * 2u;
-        let top = cell_y * 2u;
-        let row0 = top * stride;
-        let row1 = (top + 1u) * stride;
 
-        var r0: f32;
-        var g1: f32;
-        var g2: f32;
-        var b0: f32;
-        if is_mtk {
-            let w0 = raw_words[(row0 + left * 2u) >> 2u];
-            let w1 = raw_words[(row1 + left * 2u) >> 2u];
-            let p00 = f32(min((w0 & 0xffffu) >> 4u, 1023u));
-            let p10 = f32(min((w0 >> 20u), 1023u));
-            let p01 = f32(min((w1 & 0xffffu) >> 4u, 1023u));
-            let p11 = f32(min((w1 >> 20u), 1023u));
-            r0 = pick4(p00, p10, p01, p11, params.cell_dx.x, params.cell_dy.x);
-            g1 = pick4(p00, p10, p01, p11, params.cell_dx.y, params.cell_dy.y);
-            g2 = pick4(p00, p10, p01, p11, params.cell_dx.z, params.cell_dy.z);
-            b0 = pick4(p00, p10, p01, p11, params.cell_dx.w, params.cell_dy.w);
-        } else {
+        var r0 = 0.0;
+        var g1 = 0.0;
+        var g2 = 0.0;
+        var b0 = 0.0;
+        var brightest = 0.0;
+
+        // Average a 2x2 Bayer cell block when downsampling by >= 2x to cut
+        // high-frequency chroma/luma noise in preview and recorded video.
+        let box_n = select(1u, 2u, step >= 2u && (cell_x + 1u) < cells_x && (cell_y + 1u) < cells_y);
+        for (var dy = 0u; dy < box_n; dy = dy + 1u) {
+            let top = (cell_y + dy) * 2u;
+            let row0 = top * stride;
+            let row1 = (top + 1u) * stride;
             let r_row = select(row0, row1, params.cell_dy.x != 0u);
             let g1_row = select(row0, row1, params.cell_dy.y != 0u);
             let g2_row = select(row0, row1, params.cell_dy.z != 0u);
             let b_row = select(row0, row1, params.cell_dy.w != 0u);
-            r0 = read_sample_qcom(r_row, left + params.cell_dx.x);
-            g1 = read_sample_qcom(g1_row, left + params.cell_dx.y);
-            g2 = read_sample_qcom(g2_row, left + params.cell_dx.z);
-            b0 = read_sample_qcom(b_row, left + params.cell_dx.w);
+            for (var dx = 0u; dx < box_n; dx = dx + 1u) {
+                let left = (cell_x + dx) * 2u;
+                var sr: f32;
+                var sg1: f32;
+                var sg2: f32;
+                var sb: f32;
+                if is_mtk {
+                    let w0 = raw_words[(row0 + left * 2u) >> 2u];
+                    let w1 = raw_words[(row1 + left * 2u) >> 2u];
+                    let p00 = f32(min((w0 & 0xffffu) >> 4u, 1023u));
+                    let p10 = f32(min((w0 >> 20u), 1023u));
+                    let p01 = f32(min((w1 & 0xffffu) >> 4u, 1023u));
+                    let p11 = f32(min((w1 >> 20u), 1023u));
+                    sr = pick4(p00, p10, p01, p11, params.cell_dx.x, params.cell_dy.x);
+                    sg1 = pick4(p00, p10, p01, p11, params.cell_dx.y, params.cell_dy.y);
+                    sg2 = pick4(p00, p10, p01, p11, params.cell_dx.z, params.cell_dy.z);
+                    sb = pick4(p00, p10, p01, p11, params.cell_dx.w, params.cell_dy.w);
+                } else {
+                    sr = read_sample_qcom(r_row, left + params.cell_dx.x);
+                    sg1 = read_sample_qcom(g1_row, left + params.cell_dx.y);
+                    sg2 = read_sample_qcom(g2_row, left + params.cell_dx.z);
+                    sb = read_sample_qcom(b_row, left + params.cell_dx.w);
+                }
+                r0 = r0 + sr;
+                g1 = g1 + sg1;
+                g2 = g2 + sg2;
+                b0 = b0 + sb;
+                brightest = max(brightest, max(max(sr, sg1), max(sg2, sb)));
+            }
         }
-        let brightest = max(max(r0, g1), max(g2, b0));
+        let inv_n = 1.0 / f32(box_n * box_n);
+        r0 = r0 * inv_n;
+        g1 = g1 * inv_n;
+        g2 = g2 * inv_n;
+        b0 = b0 * inv_n;
 
         let black = params.levels.x;
         let scale = params.levels.y;

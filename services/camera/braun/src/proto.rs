@@ -27,15 +27,23 @@ pub enum Request {
     /// The client has read the frame in this slot.
     Release(u32),
     /// Start recording video into the attached file descriptor.
+    /// An optional second file descriptor carries a connected PipeWire socket
+    /// for microphone audio capture across user/system session boundaries.
     /// `encoder` is a GStreamer element name or empty/`"auto"` for default.
+    /// `width`/`height` of `0` records at the native preview size.
     StartRecording {
         encoder: String,
         audio: bool,
+        width: u32,
+        height: u32,
     },
     /// Stop the active video recording and flush the container.
     StopRecording,
     /// Query available video encoders and microphone audio support.
     RecordingCapabilities,
+    /// Select a colour profile (`"natural"`, `"vivid"`, `"warm"`, `"cool"`,
+    /// `"mono"`) applied to preview, video, and photos.
+    ColorProfile(String),
 }
 
 /// What braun says.
@@ -133,13 +141,24 @@ impl Request {
                 out.push(6);
                 out.extend_from_slice(&slot.to_le_bytes());
             }
-            Request::StartRecording { encoder, audio } => {
+            Request::StartRecording {
+                encoder,
+                audio,
+                width,
+                height,
+            } => {
                 out.push(7);
                 out.push(*audio as u8);
+                out.extend_from_slice(&width.to_le_bytes());
+                out.extend_from_slice(&height.to_le_bytes());
                 out.extend_from_slice(encoder.as_bytes());
             }
             Request::StopRecording => out.push(8),
             Request::RecordingCapabilities => out.push(9),
+            Request::ColorProfile(profile) => {
+                out.push(10);
+                out.extend_from_slice(profile.as_bytes());
+            }
         }
         out
     }
@@ -163,19 +182,31 @@ impl Request {
             6 => Request::Release(reader.u32()?),
             7 => {
                 if let Some([audio]) = reader.take::<1>() {
+                    let (width, height) = if reader.0.len() >= 8 {
+                        let w = reader.u32().unwrap_or(0);
+                        let h = reader.u32().unwrap_or(0);
+                        (w, h)
+                    } else {
+                        (0, 0)
+                    };
                     Request::StartRecording {
                         encoder: reader.rest(),
                         audio: audio != 0,
+                        width,
+                        height,
                     }
                 } else {
                     Request::StartRecording {
                         encoder: String::new(),
                         audio: false,
+                        width: 0,
+                        height: 0,
                     }
                 }
             }
             8 => Request::StopRecording,
             9 => Request::RecordingCapabilities,
+            10 => Request::ColorProfile(reader.rest()),
             _ => return None,
         })
     }
@@ -533,13 +564,18 @@ mod tests {
             Request::StartRecording {
                 encoder: String::new(),
                 audio: false,
+                width: 0,
+                height: 0,
             },
             Request::StartRecording {
                 encoder: "v4l2h264enc".into(),
                 audio: true,
+                width: 720,
+                height: 960,
             },
             Request::StopRecording,
             Request::RecordingCapabilities,
+            Request::ColorProfile("vivid".into()),
         ] {
             assert_eq!(Request::decode(&request.encode()), Some(request));
         }
@@ -549,6 +585,8 @@ mod tests {
             Some(Request::StartRecording {
                 encoder: String::new(),
                 audio: false,
+                width: 0,
+                height: 0,
             })
         );
         for reply in [
