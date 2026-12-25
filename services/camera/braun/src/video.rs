@@ -97,10 +97,30 @@ impl Encoder {
     /// GStreamer pipeline fragment from `videoconvert` output to the parser/muxer.
     fn pipeline_args(self) -> &'static [&'static str] {
         match self {
-            Encoder::V4l2H264 => &["video/x-raw,format=NV12", "!", "v4l2h264enc"],
-            Encoder::V4l2H265 => &["video/x-raw,format=NV12", "!", "v4l2h265enc"],
-            Encoder::V4l2Vp8 => &["video/x-raw,format=NV12", "!", "v4l2vp8enc"],
-            Encoder::V4l2Mpeg4 => &["video/x-raw,format=NV12", "!", "v4l2mpeg4enc"],
+            Encoder::V4l2H264 => &[
+                "video/x-raw,format=NV12",
+                "!",
+                "v4l2h264enc",
+                "extra-controls=c,video_bitrate=4000000",
+            ],
+            Encoder::V4l2H265 => &[
+                "video/x-raw,format=NV12",
+                "!",
+                "v4l2h265enc",
+                "extra-controls=c,video_bitrate=4000000",
+            ],
+            Encoder::V4l2Vp8 => &[
+                "video/x-raw,format=NV12",
+                "!",
+                "v4l2vp8enc",
+                "extra-controls=c,video_bitrate=4000000",
+            ],
+            Encoder::V4l2Mpeg4 => &[
+                "video/x-raw,format=NV12",
+                "!",
+                "v4l2mpeg4enc",
+                "extra-controls=c,video_bitrate=4000000",
+            ],
             Encoder::X264 => &[
                 "video/x-raw,format=I420",
                 "!",
@@ -515,9 +535,51 @@ fn spawn_pipeline(
     let writer = std::thread::Builder::new()
         .name("braun-video".into())
         .spawn(move || {
-            for frame in rx {
-                if stdin.write_all(&frame).is_err() {
+            // Pace output to a constant 30 fps wall-clock cadence, repeating the
+            // most recent preview frame when sensor exposure runs slower than
+            // 30 fps so video duration stays locked to real-time PipeWire audio.
+            const FRAME_INTERVAL: Duration = Duration::from_nanos(33_333_333);
+            let Ok(mut latest) = rx.recv() else {
+                return;
+            };
+            if stdin.write_all(&latest).is_err() {
+                return;
+            }
+            let mut next_tick = Instant::now() + FRAME_INTERVAL;
+            loop {
+                let now = Instant::now();
+                if now < next_tick {
+                    match rx.recv_timeout(next_tick - now) {
+                        Ok(frame) => {
+                            latest = frame;
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                // Drain any newer frames queued before emitting this tick.
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(frame) => latest = frame,
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if stdin.write_all(&latest).is_err() {
                     break;
+                }
+                if disconnected {
+                    break;
+                }
+                next_tick += FRAME_INTERVAL;
+                let now_after = Instant::now();
+                if next_tick + FRAME_INTERVAL * 4 < now_after {
+                    next_tick = now_after + FRAME_INTERVAL;
                 }
             }
             let _ = stdin.flush();
