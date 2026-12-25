@@ -178,8 +178,9 @@ message. `braun::client` speaks it; `braun::proto` has the encoding.
 | `Shoot(shot)` with a file, or a file, a raw file and a notes file | Take photo `shot` into the file |
 | `Shoot(shot)` with `width` and `height` after the shot, and a file | Take photo `shot` into the file at that size: the middle of the frame at its aspect ratio, scaled |
 | `Release(slot)` | The preview in `slot` is read |
-| `StartRecording` with a file | Start recording H.264 MP4 video into the file (`v4l2h264enc`, falling back to `x264enc` or `openh264enc`) |
-| `StopRecording` | Stop recording and flush the MP4 container |
+| `StartRecording { encoder, audio }` with a file | Start recording video into the file using the named GStreamer encoder (`v4l2h264enc`, `v4l2h265enc`, `v4l2vp8enc`, `v4l2mpeg4enc`, `x264enc`, `openh264enc`, or empty/`auto`), with optional microphone audio (`pipewiresrc`/`pulsesrc` + `voaacenc`/`avenc_aac`/`opusenc`) |
+| `StopRecording` | Stop recording and flush the container |
+| `RecordingCapabilities` | Query available video encoders and microphone audio support |
 
 | Reply | Meaning |
 |---|---|
@@ -191,6 +192,7 @@ message. `braun::client` speaks it; `braun::proto` has the encoding.
 | `RecordingStarted` | Video recording has started |
 | `RecordingStopped` | Video recording has stopped and the output file is flushed |
 | `RecordingFailed(text)` | Video recording failed to start or finish |
+| `RecordingCapabilities { encoders, audio }` | Available GStreamer video encoder names and whether audio capture is supported |
 
 One camera streams at a time. The session that opens one last takes it,
 and the one streaming hears `Failed(0, "another app took the camera")`.

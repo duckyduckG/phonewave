@@ -26,10 +26,16 @@ pub enum Request {
     Shoot(u32, Option<(u32, u32)>),
     /// The client has read the frame in this slot.
     Release(u32),
-    /// Start recording video into the attached file descriptor (MP4).
-    StartRecording,
+    /// Start recording video into the attached file descriptor.
+    /// `encoder` is a GStreamer element name or empty/`"auto"` for default.
+    StartRecording {
+        encoder: String,
+        audio: bool,
+    },
     /// Stop the active video recording and flush the container.
     StopRecording,
+    /// Query available video encoders and microphone audio support.
+    RecordingCapabilities,
 }
 
 /// What braun says.
@@ -64,6 +70,11 @@ pub enum Reply {
     RecordingStopped,
     /// Video recording failed to start or finish.
     RecordingFailed(String),
+    /// Available video encoders and whether audio capture is supported.
+    RecordingCapabilities {
+        encoders: Vec<String>,
+        audio: bool,
+    },
 }
 
 /// The most descriptors beside one message.
@@ -122,8 +133,13 @@ impl Request {
                 out.push(6);
                 out.extend_from_slice(&slot.to_le_bytes());
             }
-            Request::StartRecording => out.push(7),
+            Request::StartRecording { encoder, audio } => {
+                out.push(7);
+                out.push(*audio as u8);
+                out.extend_from_slice(encoder.as_bytes());
+            }
             Request::StopRecording => out.push(8),
+            Request::RecordingCapabilities => out.push(9),
         }
         out
     }
@@ -145,8 +161,21 @@ impl Request {
                 )
             }
             6 => Request::Release(reader.u32()?),
-            7 => Request::StartRecording,
+            7 => {
+                if let Some([audio]) = reader.take::<1>() {
+                    Request::StartRecording {
+                        encoder: reader.rest(),
+                        audio: audio != 0,
+                    }
+                } else {
+                    Request::StartRecording {
+                        encoder: String::new(),
+                        audio: false,
+                    }
+                }
+            }
             8 => Request::StopRecording,
+            9 => Request::RecordingCapabilities,
             _ => return None,
         })
     }
@@ -210,6 +239,16 @@ impl Reply {
                 }
                 out.extend_from_slice(&text.as_bytes()[..end]);
             }
+            Reply::RecordingCapabilities { encoders, audio } => {
+                out.push(9);
+                out.push(*audio as u8);
+                let joined = encoders.join("\n");
+                let mut end = joined.len().min(MAX_MESSAGE - 4);
+                while !joined.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.extend_from_slice(&joined.as_bytes()[..end]);
+            }
         }
         out
     }
@@ -237,6 +276,16 @@ impl Reply {
             6 => Reply::RecordingStarted,
             7 => Reply::RecordingStopped,
             8 => Reply::RecordingFailed(reader.rest()),
+            9 => {
+                let audio = reader.take::<1>()?[0] != 0;
+                let rest = reader.rest();
+                let encoders = if rest.is_empty() {
+                    Vec::new()
+                } else {
+                    rest.split('\n').map(String::from).collect()
+                };
+                Reply::RecordingCapabilities { encoders, audio }
+            }
             _ => return None,
         })
     }
@@ -481,11 +530,27 @@ mod tests {
             Request::Shoot(7, None),
             Request::Shoot(8, Some((1440, 1080))),
             Request::Release(2),
-            Request::StartRecording,
+            Request::StartRecording {
+                encoder: String::new(),
+                audio: false,
+            },
+            Request::StartRecording {
+                encoder: "v4l2h264enc".into(),
+                audio: true,
+            },
             Request::StopRecording,
+            Request::RecordingCapabilities,
         ] {
             assert_eq!(Request::decode(&request.encode()), Some(request));
         }
+        // Legacy 1-byte StartRecording packet decodes cleanly.
+        assert_eq!(
+            Request::decode(&[7]),
+            Some(Request::StartRecording {
+                encoder: String::new(),
+                audio: false,
+            })
+        );
         for reply in [
             Reply::Opened {
                 width: 3072,
@@ -506,6 +571,14 @@ mod tests {
             Reply::RecordingStarted,
             Reply::RecordingStopped,
             Reply::RecordingFailed("no encoder".into()),
+            Reply::RecordingCapabilities {
+                encoders: vec!["v4l2h264enc".into(), "x264enc".into()],
+                audio: true,
+            },
+            Reply::RecordingCapabilities {
+                encoders: Vec::new(),
+                audio: false,
+            },
         ] {
             assert_eq!(Reply::decode(&reply.encode()), Some(reply));
         }

@@ -18,7 +18,7 @@ use crate::gpu::Gpu;
 use crate::isp::{self, Exposure, Rendering, Tone};
 use crate::photo::{self, Group};
 use crate::proto::{self, Reply, Request, Shared};
-use crate::video::Recorder;
+use crate::video::{self, Encoder, Recorder};
 
 /// Frames the sensor takes to apply new exposure controls, plus one.
 const SETTLE: usize = 3;
@@ -229,10 +229,11 @@ impl Session {
                     &self.socket,
                     &Reply::Failed(shot, "no camera is open".into()),
                 ),
-                Request::StartRecording => tell(
+                Request::StartRecording { .. } => tell(
                     &self.socket,
                     &Reply::RecordingFailed("no camera is open".into()),
                 ),
+                Request::RecordingCapabilities => tell(&self.socket, &recording_capabilities()),
                 Request::Close
                 | Request::Focus(..)
                 | Request::Release(_)
@@ -356,19 +357,20 @@ impl Session {
                             .map_err(failed)?;
                         since_exposure = 0;
                     }
-                    Request::StartRecording => {
+                    Request::StartRecording { encoder, audio } => {
                         if recorder.is_some() {
                             tell(
                                 &self.socket,
                                 &Reply::RecordingFailed("already recording".into()),
                             );
                         } else if let Some(fd) = fds.into_iter().next() {
-                            match Recorder::start(File::from(fd)) {
+                            match Recorder::start(File::from(fd), &encoder, audio) {
                                 Ok(rec) => {
                                     eprintln!(
-                                        "braun: {}: recording started ({})",
+                                        "braun: {}: recording started ({}, audio={})",
                                         camera.id,
-                                        rec.encoder().name()
+                                        rec.encoder().name(),
+                                        rec.has_audio()
                                     );
                                     recorder = Some(rec);
                                     tell(&self.socket, &Reply::RecordingStarted);
@@ -388,6 +390,9 @@ impl Session {
                         if let Some(active) = recorder.take() {
                             finish_recording(active, self.socket.clone());
                         }
+                    }
+                    Request::RecordingCapabilities => {
+                        tell(&self.socket, &recording_capabilities());
                     }
                 }
             }
@@ -530,6 +535,18 @@ impl Session {
             tell(&socket, &reply);
         });
         Ok(())
+    }
+}
+
+/// Builds a `RecordingCapabilities` reply by probing available GStreamer
+/// video encoders and audio capture support.
+fn recording_capabilities() -> Reply {
+    Reply::RecordingCapabilities {
+        encoders: Encoder::available()
+            .into_iter()
+            .map(|encoder| encoder.name().to_string())
+            .collect(),
+        audio: video::audio_available(),
     }
 }
 
