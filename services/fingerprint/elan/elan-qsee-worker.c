@@ -717,11 +717,8 @@ static int elan_wait_finger_down(struct elan_ctx *e)
 	}
 
 	int64_t last_wd = monotonic_ms();
+	bool use_poll = true;
 	while (!worker_stopping) {
-		struct pollfd p = { .fd = e->ctrl_fd, .events = POLLIN };
-		if (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR)))
-			return -ECANCELED;
-
 		if (e->resident) {
 			int64_t now = monotonic_ms();
 			if (now - last_wd >= 10000) {
@@ -729,6 +726,40 @@ static int elan_wait_finger_down(struct elan_ctx *e)
 				last_wd = now;
 			}
 		}
+
+		if (use_poll) {
+			struct pollfd pfds[2] = {
+				{ .fd = e->ctrl_fd, .events = 0 },
+				{ .fd = e->fp_fd, .events = POLLIN },
+			};
+			int r = poll(pfds, 2, 10000);
+			if (r < 0) {
+				if (errno == EINTR)
+					continue;
+				return -errno;
+			}
+			if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL))
+				return -ECANCELED;
+			if (pfds[1].revents & (POLLERR | POLLNVAL)) {
+				use_poll = false;
+				continue;
+			}
+			if (pfds[1].revents & POLLIN) {
+				struct elan_qsee_irq q = { .timeout_ms = 0, .pending = 0 };
+				if (ioctl(e->fp_fd, ELAN_QSEE_IOC_WAIT_IRQ, &q) < 0) {
+					if (errno == EINTR)
+						continue;
+					return -errno;
+				}
+				if (q.pending)
+					return 0;
+			}
+			continue;
+		}
+
+		struct pollfd p = { .fd = e->ctrl_fd, .events = POLLIN };
+		if (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR)))
+			return -ECANCELED;
 
 		struct elan_qsee_irq q = { .timeout_ms = 250, .pending = 0 };
 		if (ioctl(e->fp_fd, ELAN_QSEE_IOC_WAIT_IRQ, &q) < 0) {
