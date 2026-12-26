@@ -697,7 +697,22 @@ static int read_control_line(struct elan_ctx *e, char *buf, size_t len, int time
 	return -EOVERFLOW;
 }
 
-static int elan_wait_finger_down(struct elan_ctx *e)
+static bool elan_drain_irq(struct elan_ctx *e)
+{
+	struct elan_qsee_irq q = { .timeout_ms = 0, .pending = 0 };
+
+	for (int i = 0; i < 5 && !worker_stopping; i++) {
+		q.timeout_ms = 0;
+		q.pending = 0;
+		(void)ioctl(e->fp_fd, ELAN_QSEE_IOC_WAIT_IRQ, &q);
+		if (!q.pending)
+			return false;
+		usleep(10000);
+	}
+	return q.pending != 0;
+}
+
+static int elan_arm_woe(struct elan_ctx *e)
 {
 	int32_t st = 0;
 	int rc = elan_send_cmd(e, ELAN_CMD_WOE_MODE, 0, 0, &st);
@@ -707,17 +722,44 @@ static int elan_wait_finger_down(struct elan_ctx *e)
 	/*
 	 * Drain any stale IRQ or brief level glitch while WOE mode settles so
 	 * the first WAIT_IRQ does not return immediately before a real touch.
+	 * The Elan IRQ pin is edge-triggered rising and latches high if a touch
+	 * fired while idle/suspended; if it stays high after WOE_MODE, pulse
+	 * SENSING_MODE (and fall back to HW reset + INIT) so the line drops low
+	 * and can generate a fresh rising edge.
 	 */
-	for (int i = 0; i < 5 && !worker_stopping; i++) {
-		struct elan_qsee_irq q = { .timeout_ms = 0 };
-		(void)ioctl(e->fp_fd, ELAN_QSEE_IOC_WAIT_IRQ, &q);
-		if (!q.pending)
-			break;
-		usleep(10000);
-	}
+	if (!elan_drain_irq(e))
+		return 0;
+
+	(void)elan_send_cmd(e, ELAN_CMD_SENSING_MODE, 0, 0, &st);
+	rc = elan_send_cmd(e, ELAN_CMD_WOE_MODE, 0, 0, &st);
+	if (rc)
+		return rc;
+	if (!elan_drain_irq(e))
+		return 0;
+
+	fprintf(stderr, "elan-qsee-worker: IRQ line latched high in WOE, resetting sensor\n");
+	rc = elan_hw_reset(e);
+	if (rc)
+		return rc;
+	rc = elan_send_cmd(e, ELAN_CMD_INIT, 0, 0, &st);
+	if (rc)
+		return rc;
+	rc = elan_send_cmd(e, ELAN_CMD_WOE_MODE, 0, 0, &st);
+	if (rc)
+		return rc;
+	(void)elan_drain_irq(e);
+	return 0;
+}
+
+static int elan_wait_finger_down(struct elan_ctx *e)
+{
+	int rc = elan_arm_woe(e);
+	if (rc)
+		return rc;
 
 	int64_t last_wd = monotonic_ms();
 	bool use_poll = true;
+	bool suspended = false;
 	while (!worker_stopping) {
 		if (e->resident) {
 			int64_t now = monotonic_ms();
@@ -729,8 +771,8 @@ static int elan_wait_finger_down(struct elan_ctx *e)
 
 		if (use_poll) {
 			struct pollfd pfds[2] = {
-				{ .fd = e->ctrl_fd, .events = 0 },
-				{ .fd = e->fp_fd, .events = POLLIN },
+				{ .fd = e->ctrl_fd, .events = POLLIN | POLLRDHUP },
+				{ .fd = suspended ? -1 : e->fp_fd, .events = POLLIN },
 			};
 			int r = poll(pfds, 2, 10000);
 			if (r < 0) {
@@ -740,11 +782,29 @@ static int elan_wait_finger_down(struct elan_ctx *e)
 			}
 			if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL))
 				return -ECANCELED;
-			if (pfds[1].revents & (POLLERR | POLLNVAL)) {
+			if (pfds[0].revents & (POLLIN | POLLRDHUP)) {
+				char cmd[64];
+				int crc = read_control_line(e, cmd, sizeof(cmd), 0);
+				if (crc < 0)
+					return -ECANCELED;
+				if (!strcmp(cmd, "suspend")) {
+					suspended = true;
+					(void)emit_line(e, "UFW1 suspended");
+					continue;
+				}
+				if (!strcmp(cmd, "resume")) {
+					suspended = false;
+					(void)elan_arm_woe(e);
+					(void)emit_line(e, "UFW1 resumed");
+					continue;
+				}
+				return -ECANCELED;
+			}
+			if (!suspended && (pfds[1].revents & (POLLERR | POLLNVAL))) {
 				use_poll = false;
 				continue;
 			}
-			if (pfds[1].revents & POLLIN) {
+			if (!suspended && (pfds[1].revents & POLLIN)) {
 				struct elan_qsee_irq q = { .timeout_ms = 0, .pending = 0 };
 				if (ioctl(e->fp_fd, ELAN_QSEE_IOC_WAIT_IRQ, &q) < 0) {
 					if (errno == EINTR)
@@ -923,8 +983,10 @@ static int do_verify(struct elan_ctx *e)
 		return rc;
 
 	rc = elan_wait_finger_down(e);
-	if (rc)
+	if (rc) {
+		(void)elan_send_cmd(e, ELAN_CMD_RESET_PARAM, 0, 0, &st);
 		return rc;
+	}
 
 	rc = emit_line(e, "UFW1 down");
 	if (rc)
