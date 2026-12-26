@@ -622,6 +622,42 @@ static int elan_ensure_ready(struct elan_ctx *e, bool load_templates)
 	return 0;
 }
 
+static int elan_capture_image(struct elan_ctx *e, uint32_t cmd_id,
+			      int32_t *out_img_rc, const char *op_name)
+{
+	int32_t img_rc = -1;
+	int tries = 0;
+
+	/*
+	 * Mirror stock Elan HAL get_retry_BadImageMax() (10): right after WOE
+	 * wakes on initial contact, early frames frequently return -3 (wait for
+	 * finger on), -5 (area not enough), -4 (finger move), -1 (unstable or
+	 * quality NG), or -9/-10 (dirty/water). Retry briefly while the finger
+	 * settles so capture succeeds on the first touch instead of forcing a
+	 * lift and re-tap.
+	 */
+	for (tries = 1; tries <= 10 && !worker_stopping; tries++) {
+		int rc = elan_send_cmd(e, cmd_id, 0, 0, &img_rc);
+		if (rc)
+			return rc;
+		if (img_rc >= 0 || img_rc == -8 || img_rc == -2 ||
+		    img_rc == -66 || img_rc == -99)
+			break;
+		if (img_rc == -1 || img_rc == -3 || img_rc == -4 ||
+		    img_rc == -5 || img_rc == -9 || img_rc == -10) {
+			usleep(35000);
+			continue;
+		}
+		break;
+	}
+
+	if (out_img_rc)
+		*out_img_rc = img_rc;
+	fprintf(stderr, "elan-qsee-worker: %s img_rc=%d tries=%d\n",
+		op_name, img_rc, tries > 10 ? 10 : tries);
+	return 0;
+}
+
 static int read_control_line(struct elan_ctx *e, char *buf, size_t len, int timeout_ms)
 {
 	size_t used = 0;
@@ -668,17 +704,33 @@ static int elan_wait_finger_down(struct elan_ctx *e)
 	if (rc)
 		return rc;
 
-	/* Clear any stale IRQ before waiting. */
-	struct elan_qsee_irq q = { .timeout_ms = 0 };
-	(void)ioctl(e->fp_fd, ELAN_QSEE_IOC_WAIT_IRQ, &q);
+	/*
+	 * Drain any stale IRQ or brief level glitch while WOE mode settles so
+	 * the first WAIT_IRQ does not return immediately before a real touch.
+	 */
+	for (int i = 0; i < 5 && !worker_stopping; i++) {
+		struct elan_qsee_irq q = { .timeout_ms = 0 };
+		(void)ioctl(e->fp_fd, ELAN_QSEE_IOC_WAIT_IRQ, &q);
+		if (!q.pending)
+			break;
+		usleep(10000);
+	}
 
+	int64_t last_wd = monotonic_ms();
 	while (!worker_stopping) {
 		struct pollfd p = { .fd = e->ctrl_fd, .events = POLLIN };
 		if (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR)))
 			return -ECANCELED;
 
-		q.timeout_ms = 250;
-		q.pending = 0;
+		if (e->resident) {
+			int64_t now = monotonic_ms();
+			if (now - last_wd >= 10000) {
+				resident_notify("WATCHDOG=1");
+				last_wd = now;
+			}
+		}
+
+		struct elan_qsee_irq q = { .timeout_ms = 250, .pending = 0 };
 		if (ioctl(e->fp_fd, ELAN_QSEE_IOC_WAIT_IRQ, &q) < 0) {
 			if (errno == EINTR)
 				continue;
@@ -745,7 +797,7 @@ static int do_enroll(struct elan_ctx *e)
 
 		(void)elan_send_cmd(e, ELAN_CMD_SENSING_MODE, 0, 0, &st);
 		int32_t img_rc = -1;
-		rc = elan_send_cmd(e, ELAN_CMD_GET_IMG_ENROLL, 0, 0, &img_rc);
+		rc = elan_capture_image(e, ELAN_CMD_GET_IMG_ENROLL, &img_rc, "enroll");
 		if (rc)
 			goto abort_enroll;
 
@@ -770,8 +822,12 @@ static int do_enroll(struct elan_ctx *e)
 				sample_code = 0;
 			else
 				sample_code = 3; /* retry (partial / too similar) */
+			fprintf(stderr, "elan-qsee-worker: enroll en_rc=%d rem=%u total=%u\n",
+				en_rc, rem, total);
 		} else if (img_rc == -2 || img_rc == -66) {
 			(void)elan_hw_reset(e);
+			if (img_rc == -66)
+				(void)elan_send_cmd(e, ELAN_CMD_REK, 0, 0, &st);
 			(void)elan_send_cmd(e, ELAN_CMD_ESD_RESET, 0, 0, &st);
 		}
 		if (!total)
@@ -861,7 +917,7 @@ static int do_verify(struct elan_ctx *e)
 
 	(void)elan_send_cmd(e, ELAN_CMD_SENSING_MODE, 0, 0, &st);
 	int32_t img_rc = -1;
-	rc = elan_send_cmd(e, ELAN_CMD_GET_IMG_VERIFY, 0, 0, &img_rc);
+	rc = elan_capture_image(e, ELAN_CMD_GET_IMG_VERIFY, &img_rc, "verify");
 	if (rc)
 		return rc;
 
@@ -883,10 +939,14 @@ static int do_verify(struct elan_ctx *e)
 			code = 0;
 			(void)elan_send_cmd(e, ELAN_CMD_UPDATE_ALL, 0, 0, &st);
 		}
+		fprintf(stderr, "elan-qsee-worker: verify v_rc=%d idx=%d fid=%u code=%u\n",
+			v_rc, idx, fid, code);
 	} else {
 		code = 3; /* bad image */
 		if (img_rc == -2 || img_rc == -66) {
 			(void)elan_hw_reset(e);
+			if (img_rc == -66)
+				(void)elan_send_cmd(e, ELAN_CMD_REK, 0, 0, &st);
 			(void)elan_send_cmd(e, ELAN_CMD_ESD_RESET, 0, 0, &st);
 		}
 	}
