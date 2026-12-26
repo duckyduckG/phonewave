@@ -10,7 +10,9 @@ ConditionPathExists=/dev/elan_qsee_listener
 [Service]
 Type=notify
 ExecStart=/usr/lib/phonewave-fingerprint/elan-qsee-worker serve
-WatchdogSec=30
+# Do not set WatchdogSec: systemd watchdogs use CLOCK_BOOTTIME which keeps
+# ticking during s2idle/mem suspend and kills the frozen worker with SIGABRT
+# immediately on resume.
 Restart=on-failure
 RestartSec=5
 TimeoutStartSec=20
